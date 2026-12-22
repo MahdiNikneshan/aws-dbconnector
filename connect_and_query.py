@@ -1,57 +1,66 @@
+"""Connect to Aurora PostgreSQL (or any PostgreSQL) and run a small health check."""
 import os
 import sys
-from dotenv import load_dotenv
+from collections.abc import Mapping
+
 import psycopg2
+from dotenv import load_dotenv
+
+REQUIRED = ("DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD")
+
+
+class ConfigError(ValueError):
+    """The connection settings are missing or not valid."""
+
+
+def connection_settings(env: Mapping[str, str]) -> dict:
+    """Build psycopg2 connection arguments from environment variables."""
+    missing = [name for name in REQUIRED if not env.get(name)]
+    if missing:
+        raise ConfigError(f"Missing required env vars: {', '.join(missing)}")
+
+    port = env.get("DB_PORT") or "5432"
+    if not port.isdigit():
+        raise ConfigError(f"DB_PORT must be a number, got {port!r}")
+
+    settings = {
+        "host": env["DB_HOST"],
+        "port": int(port),
+        "dbname": env["DB_NAME"],
+        "user": env["DB_USER"],
+        "password": env["DB_PASSWORD"],
+        # Encrypt and verify the server unless told otherwise.
+        "sslmode": env.get("DB_SSLMODE") or "verify-full",
+        "connect_timeout": 10,
+    }
+    if env.get("DB_SSLROOTCERT"):
+        settings["sslrootcert"] = env["DB_SSLROOTCERT"]
+    return settings
+
+
+def health_check(settings: dict) -> str:
+    """Return the database time and server version, or raise psycopg2.Error."""
+    conn = psycopg2.connect(**settings)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("select now(), current_setting('server_version')")
+            now, version = cur.fetchone()
+        return f"Connected. PostgreSQL {version}, database time: {now}"
+    finally:
+        conn.close()
 
 
 def main() -> int:
     load_dotenv()
-
-    host = os.getenv("DB_HOST")
-    port = int(os.getenv("DB_PORT", "5432"))
-    name = os.getenv("DB_NAME")
-    user = os.getenv("DB_USER")
-    password = os.getenv("DB_PASSWORD")
-    sslmode = os.getenv("DB_SSLMODE")
-    sslrootcert = os.getenv("DB_SSLROOTCERT")
-
-    missing = [k for k, v in {
-        "DB_HOST": host,
-        "DB_NAME": name,
-        "DB_USER": user,
-        "DB_PASSWORD": password,
-    }.items() if not v]
-
-    if missing:
-        print(f"Missing required env vars: {', '.join(missing)}")
-        return 1
-
-    conn = None
     try:
-        connect_kwargs = dict(
-            host=host,
-            port=port,
-            dbname=name,
-            user=user,
-            password=password,
-        )
-        if sslmode:
-            connect_kwargs["sslmode"] = sslmode
-        if sslrootcert:
-            connect_kwargs["sslrootcert"] = sslrootcert
-
-        conn = psycopg2.connect(**connect_kwargs)
-        with conn.cursor() as cur:
-            cur.execute("select now();")
-            row = cur.fetchone()
-            print(f"Connected. Database time: {row[0]}")
-        return 0
-    except Exception as exc:
-        print(f"Connection failed: {exc}")
+        print(health_check(connection_settings(os.environ)))
+    except ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except psycopg2.Error as exc:
+        print(f"Connection failed: {exc}", file=sys.stderr)
         return 2
-    finally:
-        if conn is not None:
-            conn.close()
+    return 0
 
 
 if __name__ == "__main__":
